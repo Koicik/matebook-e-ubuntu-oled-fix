@@ -1,6 +1,8 @@
-# MateBook E（DRC-WXX）Ubuntu 24.04 OLED 显示问题修复记录
+# MateBook E（DRC-WXX）OLED 显示问题修复记录
 
 日期：2026-12-21　　主机名：matebook-oled　　局域网 IP：<笔记本IP>
+
+> 本文主体（一～十一章）是 **Ubuntu 24.04** 上的完整排查过程。2026-12-21 整盘换成 **deepin 25.3.0** 后，同一套方案在新系统上重新落地，新增的坑与结论见 **第十二章**。
 
 ---
 
@@ -512,3 +514,133 @@ open('/lib/firmware/vbt_60h.bin', 'wb').write(bytes(b))
 ```
 
 配套内核参数里记得带 `i915.dsi_dl_depth=640`，那一项是第十一章之前就定下来的安全下限。
+
+---
+
+## 十二、迁到 deepin 25.3.0：同一套方案在新系统上重落地
+
+日期：2026-12-21　　主机名：Qin-PC　　用户：`Qin`
+
+2026-12-21 把这台机器从 Ubuntu 24.04 **整盘覆盖**安装成 deepin 25.3.0 社区版（内核 `6.6.159-amd64-desktop-hwe`，ostree + 磐石不可变结构）。VBT 那套思路完全通用，但踩了三个 Ubuntu 上没有的坑，其中一个直接导致"配了等于没配"。
+
+### 12.1 坑一：磐石只读，`/lib/firmware` 写不进去
+
+```
+$ sudo cp vbt_60h.bin /lib/firmware/
+cp: 无法创建普通文件 '/lib/firmware/vbt_60h.bin': 只读文件系统
+```
+
+deepin 25 的"磐石"把 `/usr`（连带 `/lib` → `/usr/lib` 的软链）只读挂载。要开写：
+
+```bash
+sudo deepin-immutable-writable enable      # 新版
+# 旧版：sudo deepin-immutable-ctl disable-system-protect enable
+# 执行后需重启生效
+```
+
+代价是快照与原子回滚失效。要往 `/lib/firmware`、`/lib/modules` 里写东西，这个取舍绕不过去。
+
+### 12.2 坑二：VBT 必须打进 initramfs（本章最关键的一条）
+
+装完脚本、modprobe 参数也写对了，`cat /sys/module/i915/parameters/vbt_firmware` 确实返回 `vbt_60h.bin`，但屏幕依旧是半屏果冻。dmesg：
+
+```
+i915: firmware: failed to load vbt_60h.bin (-2)
+i915: *ERROR* Requesting VBT firmware "vbt_60h.bin" failed (-2)
+...
+mismatch in crtc_htotal (expected 2842, found 2720)
+```
+
+**`-2` 就是 `ENOENT`，文件根本没过手。** 文件在 `/lib/firmware` 里躺着，但 i915 是在 **initramfs 阶段** probe 的，那一刻真正的根文件系统还没挂载，它只能看到 initrd 里打包的内容。
+
+initrd 里本来有一整目录 `usr/lib/firmware/i915/*`，但**没有任何 `vbt_*.bin`**：initramfs-tools 只会自动收集模块通过 `MODULE_FIRMWARE` 声明过的固件，而 `vbt_firmware=` 是运行时参数，它不知道，不会主动打包。Ubuntu 那边是靠 `/etc/initramfs-tools/hooks/` 里的自定义 hook 解决的，deepin 全新安装后这个 hook 不存在。
+
+补一个 hook（`/etc/initramfs-tools/hooks/i915-vbt`，权限 755）：
+
+```sh
+#!/bin/sh
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case $1 in
+prereqs) prereqs; exit 0 ;;
+esac
+. /usr/share/initramfs-tools/hook-functions
+for f in vbt_60h.bin vbt_video.bin vbt_r262.bin; do
+    [ -f "/lib/firmware/$f" ] && copy_file firmware "/lib/firmware/$f"
+done
+```
+
+然后 `sudo update-initramfs -u -k all`，用 `lsinitramfs /boot/initrd.img-<内核> | grep -i vbt` 确认三行都在，再重启。
+
+**判断固件到底加载成功没有，看 dmesg 有没有 `failed to load vbt_*.bin`，不要只看 `/sys/module/i915/parameters/vbt_firmware`——那个参数只说明"参数值被记下了"，不代表文件读到了。**
+
+### 12.3 坑三：`nomodeset` 是持久化在 `/etc/default/grub` 里的
+
+deepin 安装器的 `installation without graphics driver` 选项等价于带 `nomodeset`，它会写进 `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX_DEFAULT`，再由 `update-grub` 展开到 `/boot/grub/grub.cfg`（本机 4 处）。
+
+在 GRUB 菜单里按 `e` 临时删掉**只能管这一次**，重启就回来了。要持久生效必须：
+
+```bash
+sudo sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="video=efifb:nobgrt splash quiet loglevel=0 locales=zh_CN.UTF-8"/' /etc/default/grub
+sudo update-grub
+```
+
+排查期间建议先把 `quiet splash loglevel=0` 换成 `loglevel=7`：屏幕万一挂了，开机报错直接显示在屏上；另外 `sudo journalctl -k -b -1` 能读上一次启动的内核日志，黑屏也不会丢证据。
+
+### 12.4 结果：一次对上
+
+12.2 + 12.3 修完重启，`i915_display_info` 直接给出与 Ubuntu 完全一致的时序：
+
+```
+[CRTC:98:pipe A]:
+    adjusted_mode="2560x1600": 60 381990 2560 2762 2802 3723 1600 1615 1630 1710
+[CONNECTOR:308:DSI-1]: status: connected
+    "2560x1600": 60 381990 2560 2762 2802 3723 1600 1615 1630 1710 0x48 0x5
+```
+
+刷新 \(381990000 \div (3722 \times 1710) = 60.018\ \text{Hz}\)。屏幕正常，无果冻、无残影。
+
+**与 Ubuntu 最大的不同：这一版没有替换 `i915.ko`。** deepin `6.6.159` 的原厂模块在 2.292 G 链路上没有出现 Ubuntu 上那种果冻，说明 `dsi_dl_depth=640` 在这台机器的这个内核上不是必需的。**说明：原厂模块不提供 `dsi_dl_depth` 参数，也没有暴露读取实际 DL 深度的接口，所以这条判据只有"画面是否果冻"，没有数值证据。**
+
+这个差异带来一个很实际的好处：不需要编译模块、不需要 DKMS、不需要给模块签名，**Secure Boot 可以直接重新打开**——整套修复只有"一个数据文件 + 一个 modprobe 参数 + 一个 initramfs hook"，全是纯数据。
+
+### 12.5 顺手消掉 htotal 的 3723/3722 报错
+
+VBT 里 hblank 1163 → htotal 3723（奇数），而转码器只存偶数值，硬件读回来是 3722，于是每次开机刷 8 行：
+
+```
+*ERROR* [CRTC:98:pipe A] mismatch in crtc_htotal (expected 3723, found 3722)
+```
+
+把 hblank 改成 1162（htotal 3722）：硬件实际值一个像素都没变，刷新仍是 60.018 Hz，但校验通过、日志彻底安静。改完记得重算 `0x1a` 的校验和并重建 initrd。
+
+### 12.6 deepin 版最终配置
+
+| 项 | 值 |
+|---|---|
+| 系统 | deepin 25.3.0 社区版，ostree + 磐石（已 `deepin-immutable-writable enable`） |
+| 内核 | `6.6.159-amd64-desktop-hwe`，**原厂 i915.ko（未替换）** |
+| VBT | `vbt_60h.bin`：dclk 381 990、hblank 1162、vblank 110、target 1 145 970、`general_params` bit5 = 0 |
+| initramfs hook | `/etc/initramfs-tools/hooks/i915-vbt` |
+| modprobe | `/etc/modprobe.d/zz-i915-matebook.conf`：`enable_psr=0 enable_fbc=0 enable_dc=0 nuclear_pageflip=1 vbt_firmware=vbt_60h.bin` |
+| 启动参数 | `video=efifb:nobgrt splash quiet loglevel=0 locales=zh_CN.UTF-8`（**无 nomodeset**） |
+| 实测时序 | `60 381990 2560 2762 2802 3723/3722 1600 1615 1630 1710`，60.018 Hz，DL 双链路 |
+| 备份 | `/root/matebook-deepin-backup/`（固件、modprobe、hook、grub 及打包 tar.gz） |
+
+### 12.7 验证与回滚
+
+验证：
+
+```bash
+sudo cat /sys/module/i915/parameters/vbt_firmware            # 应输出 vbt_60h.bin
+sudo dmesg | grep -iE "failed to load vbt|Requesting VBT"    # 应无输出（加载成功时不打印）
+sudo cat /sys/kernel/debug/dri/0/i915_display_info | head -6 # 看 adjusted_mode
+```
+
+回滚：`/root/matebook-deepin-backup/vbt_60h.bin.hblank1163` 拷回 `/lib/firmware/vbt_60h.bin` 后 `update-initramfs -u`；或在 modprobe 里改成 `vbt_firmware=vbt_video.bin`（只做了视频模式修正、保留原厂时序）做对比排查。
+
+### 12.8 脚本
+
+`deepin/install-deepin.sh` 一把梭：复制固件、写 modprobe、写 initramfs hook、重建 initrd、备份原厂模块。执行前请先 `deepin-immutable-writable enable` 并重启。
+
+`deepin/mkvbt_1162.py`：从 `vbt_video.bin` 生成 hblank=1162 的版本并重算校验和。
