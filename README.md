@@ -646,3 +646,36 @@ sudo cat /sys/kernel/debug/dri/0/i915_display_info | head -6 # 看 adjusted_mode
 `deepin/install-deepin.sh` 一把梭：复制固件、写 modprobe、写 initramfs hook、重建 initrd、备份原厂模块。执行前请先 `deepin-immutable-writable enable` 并重启。
 
 `deepin/mkvbt_1162.py`：从 `vbt_video.bin` 生成 hblank=1162 的版本并重算校验和。
+
+### 12.9 系统升级后自动重建：自愈机制
+
+这套修复横跨三个位置，任何一处被升级动作碰到都会失效：
+
+| 升级动作 | 会被破坏的东西 | 表现 |
+|---|---|---|
+| 内核升级 | 新内核的 initrd 重新生成，若 hook 被覆盖/丢失则不含 VBT | 半屏果冻 |
+| 系统（ostree）升级 | `/usr/lib/firmware` 整体换新，VBT 文件消失 | 半屏果冻 |
+| GRUB 配置重写 | `nomodeset` 可能被写回 `/etc/default/grub` | i915 不接管，黑屏/低分辨率 |
+
+**做法：母本 + 双触发 + 幂等。**
+
+- **母本**：`/var/lib/matebook-oled-fix/`（数据分区 p5，系统升级不会覆盖），存放三个 VBT、modprobe 配置、initramfs hook。升级时只需保证母本在。
+- **自愈脚本**：`/usr/local/sbin/matebook-oled-fix-apply`（`/usr/local` 同样在数据分区上）。做五件事：固件存在且哈希一致、modprobe 参数正确、hook 存在、`/etc/default/grub` 无 `nomodeset`、**每个已安装内核的 initrd 都含 VBT**。全部已正确时不做任何改动。
+- **触发一**：`/etc/apt/apt.conf.d/99matebook-oled-fix` 里的 `DPkg::Post-Invoke`，任何 apt/dpkg 事务结束就校验一次——内核包装完、initrd 刚生成的那一刻正好接上。
+- **触发二**：`matebook-oled-fix.service`（oneshot，`multi-user.target`），每次开机再兜一次底。
+
+实测（都是真跑出来的）：
+
+| 测试 | 手段 | 结果 |
+|---|---|---|
+| initrd 缺 VBT | 移走 hook、重建 initrd（vbt 条目数 0），再触发自愈 | 检出 → 自动重建 → 复查 vbt 条目数 3 |
+| 固件被改坏 | `dd` 往 `vbt_video.bin` 里写随机字节 | 检出 → 还原，md5 与母本一致 |
+| 正常态 | 直接执行 | `状态正常，无需改动`，不做多余重建 |
+
+**三个必须知道的边界：**
+
+1. **自愈只对"下一次启动"生效**。initrd 是启动期读进内存的，当前这次启动坏了它修不了，只能是重启后恢复。所以升级完内核后，出事的那一次重启仍然会花屏，第二次就好。
+2. **磐石如果被重新启用，自愈会失败**。脚本第一件事就是探测 `/lib/firmware` 可写性，只读会先尝试 `mount -o remount,rw /usr`，仍不行就写日志 + 留 `/run/matebook-oled-fix.warn`，退出码 2。这种情况需要人工 `deepin-immutable-writable enable`。系统大版本升级后建议 `tail /var/log/matebook-oled-fix.log` 看一眼有没有这个报错。
+3. **不要手动替换 `i915.ko`**。这一版方案全程用原厂模块，一旦有人往 `/lib/modules` 塞自编译模块，内核一升级就会 DKMS/签名两头踩坑。
+
+安装方式：`sudo bash deepin/install-autoheal.sh`（会以当前系统已生效的文件为母本快照）。日志在 `/var/log/matebook-oled-fix.log`，手动触发 `sudo matebook-oled-fix-apply`。

@@ -1,0 +1,14 @@
+[Unit]
+Description=MateBook E (DRC-WXX) OLED 修复自动校验
+Documentation=https://github.com/Koicik/matebook-e-ubuntu-oled-fix
+After=local-fs.target
+ConditionPathExists=/usr/local/sbin/matebook-oled-fix-apply
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/matebook-oled-fix-apply --quiet
+RemainAfterExit=yes
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

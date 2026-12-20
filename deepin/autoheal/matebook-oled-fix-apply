@@ -1,0 +1,124 @@
+#!/bin/bash
+# matebook-oled-fix-apply —— MateBook E (DRC-WXX) OLED 修复的幂等自愈脚本
+#
+# 作用：把 VBT 固件、modprobe 参数、initramfs hook、GRUB 参数、各内核的 initrd
+#       恢复到正确状态。重复执行无副作用，正常时什么都不改。
+#
+# 触发点：
+#   1) /etc/apt/apt.conf.d/99matebook-oled-fix   每次 apt/dpkg 事务结束后
+#   2) /etc/systemd/system/matebook-oled-fix.service   每次开机
+#   3) 手动：sudo matebook-oled-fix-apply
+#
+# 母本目录：/var/lib/matebook-oled-fix（数据分区，系统升级不会覆盖）
+# 日志：/var/log/matebook-oled-fix.log
+
+set -u
+
+LIB=/var/lib/matebook-oled-fix
+FW=/lib/firmware
+LOG=/var/log/matebook-oled-fix.log
+QUIET=0
+[ "${1:-}" = "--quiet" ] && QUIET=1
+rc=0
+changed=0
+
+log() {
+    echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null
+    [ "$QUIET" -eq 1 ] || echo "$*"
+}
+
+[ -d "$LIB" ] || { log "ERROR: 母本目录 $LIB 不存在"; exit 1; }
+
+# ---- 0. 可写性：磐石只读时先尝试把 /usr 重挂为可写 ----
+if [ ! -w "$FW" ]; then
+    mount -o remount,rw /usr 2>/dev/null || true
+fi
+if [ ! -w "$FW" ]; then
+    log "ERROR: $FW 不可写（磐石只读）。先执行 sudo deepin-immutable-writable enable 再重启。"
+    echo "oled-fix: /lib/firmware 不可写（磐石只读），OLED 修复未生效" > /run/matebook-oled-fix.warn 2>/dev/null || true
+    exit 2
+fi
+rm -f /run/matebook-oled-fix.warn 2>/dev/null || true
+
+# ---- 1. 固件 ----
+for f in vbt_60h.bin vbt_video.bin vbt_r262.bin; do
+    if [ ! -f "$LIB/$f" ]; then
+        log "ERROR: 母本缺少 $f"
+        rc=1
+        continue
+    fi
+    if ! cmp -s "$LIB/$f" "$FW/$f"; then
+        if install -m 0644 "$LIB/$f" "$FW/$f"; then
+            log "restored: $FW/$f"
+            changed=1
+        else
+            log "ERROR: 写入 $FW/$f 失败"
+            rc=1
+        fi
+    fi
+done
+
+# ---- 2. modprobe 参数 ----
+if ! cmp -s "$LIB/zz-i915-matebook.conf" /etc/modprobe.d/zz-i915-matebook.conf; then
+    if install -m 0644 "$LIB/zz-i915-matebook.conf" /etc/modprobe.d/zz-i915-matebook.conf; then
+        log "restored: /etc/modprobe.d/zz-i915-matebook.conf"
+        changed=1
+    else
+        log "ERROR: 写入 modprobe 配置失败"
+        rc=1
+    fi
+fi
+
+# ---- 3. initramfs hook ----
+mkdir -p /etc/initramfs-tools/hooks
+if ! cmp -s "$LIB/i915-vbt" /etc/initramfs-tools/hooks/i915-vbt; then
+    if install -m 0755 "$LIB/i915-vbt" /etc/initramfs-tools/hooks/i915-vbt; then
+        log "restored: /etc/initramfs-tools/hooks/i915-vbt"
+        changed=1
+    else
+        log "ERROR: 写入 initramfs hook 失败"
+        rc=1
+    fi
+fi
+
+# ---- 4. GRUB：绝不允许出现 nomodeset ----
+if grep -qE '(^|[[:space:]])nomodeset([[:space:]]|$)' /etc/default/grub 2>/dev/null; then
+    cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d-%H%M%S)" 2>/dev/null || true
+    sed -i 's/[[:space:]]*nomodeset//g' /etc/default/grub
+    log "fixed: /etc/default/grub 移除了 nomodeset"
+    if command -v update-grub >/dev/null 2>&1; then
+        update-grub >/dev/null 2>&1 && log "grub.cfg 已重建"
+    fi
+    changed=1
+fi
+
+# ---- 5. 每个已安装内核的 initrd 都必须含 VBT ----
+for k in $(ls /boot/vmlinuz-* 2>/dev/null | sed 's|.*/vmlinuz-||'); do
+    if [ ! -f "/boot/initrd.img-$k" ]; then
+        log "WARN: /boot/initrd.img-$k 不存在，跳过"
+        continue
+    fi
+    if ! lsinitramfs "/boot/initrd.img-$k" 2>/dev/null | grep -q 'vbt_60h\.bin'; then
+        log "rebuild: /boot/initrd.img-$k 缺 VBT，正在重建"
+        if update-initramfs -u -k "$k" >/dev/null 2>&1; then
+            if lsinitramfs "/boot/initrd.img-$k" | grep -q 'vbt_60h\.bin'; then
+                log "ok: /boot/initrd.img-$k 已包含 VBT"
+            else
+                log "ERROR: $k 重建后仍缺 VBT，检查 hook 是否被系统覆盖"
+                rc=1
+            fi
+        else
+            log "ERROR: update-initramfs -u -k $k 失败"
+            rc=1
+        fi
+        changed=1
+    fi
+done
+
+if [ $changed -eq 1 ]; then
+    log "修复完成（本次有改动）"
+else
+    [ "$QUIET" -eq 1 ] || log "状态正常，无需改动"
+fi
+
+exit $rc
