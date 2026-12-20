@@ -347,3 +347,168 @@ def mk(target, out):
 
 mk(1138900, '/lib/firmware/vbt_r262.bin')   # 2.292 Gbps 主力档
 ```
+---
+
+## 十一、收尾：让帧率自洽、把面板请回 60 Hz
+
+第十章把链路速率摸到了 2.292 Gbps 的天花板，但那只是"像素送得快"，屏幕刷新的**节奏**还是一片混沌：内核以为 60 Hz，硬件实际在 78.6 Hz。这一章是把这个错位彻底拆掉之后的三次实验记录。
+
+### 11.1 DRM 报 60 Hz，面板却在 78.6 Hz
+
+burst 模式只做一件事：把像素时钟乘以 `burst_mode_ratio`，**不改模式本身**。源码链条（`drivers/gpu/drm/i915/display/intel_dsi_vbt.c`）：
+
+```c
+/* 第 795 行 */
+intel_dsi->pclk = mode->clock;          /* 取 VBT 里的 dclk */
+if (intel_dsi->dual_link)
+    intel_dsi->pclk /= 2;               /* 双链路每口半速 */
+
+/* 第 831–841 行 */
+if (mipi_config->target_burst_mode_freq < bitrate) {   /* 硬性拒绝 */
+    drm_err(..., "Burst mode freq is less than computed\n");
+    return false;
+}
+burst_mode_ratio = DIV_ROUND_UP(mipi_config->target_burst_mode_freq * 100, bitrate);
+intel_dsi->pclk   = DIV_ROUND_UP(intel_dsi->pclk * burst_mode_ratio, 100);
+```
+
+其中
+
+```
+bitrate = pclk × bpp / lane_count = pclk × 24 / 4 = pclk × 6
+```
+
+所以 VBT 的 `target_burst_mode_freq` 是**唯一的速率旋钮**，而模式的 `clock` 字段始终是原始 dclk。三个实测点回代全部吻合：
+
+| target_burst_mode_freq | ratio | pclk(单口) | CRTC 时钟 | 面板实际刷新 |
+|---|---|---|---|---|
+| 996 000 | 114 | 166 209 | 332 418 | 68.4 Hz |
+| 1 138 900 | 131 | 190 995 | 381 990 | 78.6 Hz |
+| 1 153 000 | 132 | 192 453 | 384 906 | 79.2 Hz（花屏） |
+
+即：用户看到的"更顺滑"是真，但桌面出帧节奏和面板扫描节奏从这一刻起就分家了。所谓 `mismatch in pixel_rate (expected 291594, found 381990)` 那条报错，正是这个分家的收据。
+
+### 11.2 改 VBT dclk 让时钟自洽，只改一半就会卡开机
+
+思路很直接：把 VBT 里的 dclk 也改成 381 990，再把 `target` 设成等于 bitrate，让 `ratio = 100%`，硬件行为一个像素都不变，但内核和桌面都知道"这是 78.6 Hz"。
+
+VBT 里这块时序的实际布局（文件偏移，u16 除 dclk 外）：
+
+| 偏移 | 字段 | 原值 |
+|---|---|---|
+| 7936 | dclk（u32） | 291 594 |
+| 7940 | hactive | 2560 |
+| 7942 | hblank | 282 |
+| 7944 | hsync_offset | 202 |
+| 7946 | hsync_width | 40 |
+| 7948 | vactive | 1600 |
+| 7950 | vblank | 110 |
+| 7952 | vsync_offset | 15 |
+| 7954 | vsync_width | 15 |
+
+**坑在这里**：dclk 和 target 是耦合的。第一次只把 dclk 改成 381 990、target 拍脑袋填成"原来的一半"572 985，结果：
+
+```
+i915 0000:00:02.0: [drm] *ERROR* Burst mode freq is less than computed
+i915 0000:00:02.0: [drm] *ERROR* crtc 170: Can't calculate constants, dotclock = 0!
+```
+
+表现为**开机卡在启动画面**——但系统其实是起来的，SSH 能进、`uptime` 正常，只是显示配置阶段被内核拒绝，没有任何 CRTC 被点亮。
+
+正确值是 `bitrate = (381990/2) × 24 / 4 = 1 145 970`。改对之后 `ratio = 100%`，`port_clock` 保持不变（2 291 940），刷新率在 DRM 里如实报成 78.60 Hz，`mismatch in pixel_rate` 消失。
+
+教训可以概括成一句：**VBT 的 dclk 与 target_burst_mode_freq 必须同改，且 target 不许小于当帧的 bitrate**，否则不是花屏，是根本没有模式。
+
+### 11.3 78.6 Hz 的代价：面板被超频了
+
+时钟自洽之后残影依然存在，于是排除了"桌面与硬件帧率错配"这一条。剩下的共同点只有一个——**面板实际被扫在 78.6 Hz**，而这块屏标称 60 Hz。
+
+这是行扫被拉快 31% 的典型后果：快速移动的垂直边缘会留下"自上而下逐步生成"的痕。把面板请回 60 Hz 后，左右两侧的残影明显减轻。
+
+要把帧率压回 60，同时保住 2.292 Gbps 的链路（错位改善靠它），只有两条路：
+
+| 做法 | 改动 | 结果 |
+|---|---|---|
+| 加宽垂直消隐 | vblank 110 → 640（vtotal 1710 → 2240） | 60.004 Hz，行数变 2240，长空白期面板易出痕 |
+| 加宽水平消隐 | hblank 282 → 1163（htotal 2842 → 3723） | 60.002 Hz，**行频 102.60 kHz 与原厂完全一致** |
+
+推荐后者。第二种做法下面板看到的垂直线数、行频、垂直同步位置全部是原厂值，唯一变化是每行结束后多空 921 个像素的时间，驱动 IC 的充放电与 OLED 保持时序完全不受打扰。
+
+顺带说明这条路为什么能兼顾两头：错位（半边滞后）由链路速率决定，帧率由 htotal×vtotal 决定，两者在 burst 模式下本来是绑死的，靠"加消隐"才被拆开。
+
+### 11.4 FBC 为什么开不起来：白名单只认 8 bit
+
+想再用 FBC 压一压连续拖动时的显示取数带宽，结果：
+
+```
+$ cat /sys/kernel/debug/dri/1/i915_fbc_status
+FBC disabled: pixel format not supported
+  [PLANE:34:plane 1A]: pixel format not supported
+```
+
+原因在 `intel_fbc.c`：
+
+```c
+static bool pixel_format_is_valid(const struct intel_plane_state *plane_state)
+{
+    ...
+    else if (DISPLAY_VER(display) >= 5 || display->platform.g4x)
+        return g4x_fbc_pixel_format_is_valid(plane_state);
+```
+
+TGL（DISPLAY_VER 12）走的是 `g4x_fbc_pixel_format_is_valid()`，只接受 8 bit 的 `XRGB8888`。而桌面合成器的 framebuffer 是 `XR30`（10 bit）：
+
+```
+uapi: [FB:633] XR30 little-endian (0x30335258), 2560x1600, visible=visible
+```
+
+`0x30335258` 就是 `'XR30'`。所以 `i915.enable_fbc=1` 在这台机器上**等于没开**，只会多两条 WARN。想真正吃到 FBC，得先让合成器退到 8 bit 输出，是否值得牺牲色深另说。
+
+### 11.5 一批"看起来吓人但其实无害"的 WARN
+
+| 日志 | 来源 | 判断 |
+|---|---|---|
+| `WARNING: display/icl_dsi.c:787 at gen11_dsi_pre_enable` | `MISSING_CASE(intel_dsi->video_mode)`——OP_MODE 寄存器没有 BURST 档 | 从强制视频模式起就一直在，无害 |
+| `mismatch in set_context_latency (expected 0, found 63936)` | `intel_modeset_verify.c` 校验 DSI 某寄存器读到垃圾值 | 无害噪声 |
+| `mismatch in crtc_htotal (expected 3723, found 3722)` | 硬件按 htotal−1 编码，校验未折算 | 属正常差值 |
+| `pipe state doesn't match!` | 上面几条的汇总输出 | 无害 |
+
+判据很简单：只要 `i915_display_info` 里 CRTC 是 `active=yes`、`plane 1A visible=yes`、`port_clock` 符合预期，这些 WARN 都可以忽略。
+
+### 11.6 最终落地配置
+
+| 项 | 值 |
+|---|---|
+| 模式 | `2560x1600 60.002 Hz`，htotal 3723 / vtotal 1710 |
+| 行频 | 102.60 kHz（与原厂 291594/2842 完全一致） |
+| VBT | `vbt_60h.bin`：dclk 381 990、hblank 1163、vblank 110、target 1 145 970、ratio 100% |
+| DSI 链路 | 2.292 Gbps（相对原始 1.994 G 提升 15%，左半边滞后的修复来源） |
+| DL 缓冲深度 | 640 行（低于 512 会出现拖动时局部重绘/内容不完整） |
+| PSR / FBC / DC | 全部关闭 |
+| 内核参数 | `i915.enable_psr=0 i915.enable_fbc=0 i915.enable_dc=0 i915.nuclear_pageflip=1 i915.vbt_firmware=vbt_60h.bin i915.dsi_dl_depth=640` |
+
+遗留问题：连续快速拖动窗口时，边框仍会有极轻微的生成痕迹。推断是扫描取数在持续高负载下偶发追不上（显示取数率比原厂高 31%，而 FBC 又用不了），属这套方案的固有成本。
+
+### 11.7 生成脚本
+
+```python
+import struct
+
+src = open('/lib/firmware/vbt_video.bin', 'rb').read()   # 已修正为视频模式的基底
+DCLK, HBL, VBL, TBF, CK = 7936, 7942, 7950, 4262, 0x1a
+
+b = bytearray(src)
+struct.pack_into('<I', b, DCLK, 381990)   # 让模式本身就是 78.6 Hz 的像素率
+struct.pack_into('<H', b, HBL, 1163)      # htotal 2842 -> 3723，把帧率压回 60
+struct.pack_into('<H', b, VBL, 110)       # vtotal 保持原厂 1710
+
+pclk    = 381990 // 2                     # 双链路每口半速
+bitrate = pclk * 24 // 4                  # bpp 24 / 4 lane
+struct.pack_into('<I', b, TBF, bitrate)   # target == bitrate -> ratio 100%
+
+b[CK] = 0
+b[CK] = (0x100 - (sum(b) & 0xFF)) & 0xFF  # 校验和必须重算
+open('/lib/firmware/vbt_60h.bin', 'wb').write(bytes(b))
+```
+
+配套内核参数里记得带 `i915.dsi_dl_depth=640`，那一项是第十一章之前就定下来的安全下限。
