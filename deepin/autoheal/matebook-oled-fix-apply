@@ -118,7 +118,8 @@ done
 if [ $changed -eq 1 ]; then
     log "修复完成（本次有改动）"
 else
-    [ "$QUIET" -eq 1 ] || log "状态正常，无需改动"
+    # 正常态也必须留一行，否则事后无法判断开机自检到底跑没跑
+    log "状态正常，无需改动"
 fi
 
 exit $rc
