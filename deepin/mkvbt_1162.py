@@ -38,9 +38,10 @@ pclk = CLK // 2                 # 双链路每口半速
 bitrate = pclk * 24 // 4        # bpp 24 / 4 lane -> pclk * 6
 struct.pack_into("<I", b, TBF, bitrate)   # target == bitrate -> ratio 100%
 
-# BDB 头部（前 0x20 字节）校验和：整段相加的低 8 位必须为 0
+# BDB 校验和：0x1a 这一个字节要让**整个 VBT 文件**逐字节求和的低 8 位为 0。
+# 注意不是只算头部 0x20 字节——按头部算会得到一个看似合理、但会被 i915 拒掉的值。
 b[CK] = 0
-b[CK] = (0x100 - (sum(b[0:0x20]) & 0xFF)) & 0xFF
+b[CK] = (0x100 - (sum(b) & 0xFF)) & 0xFF
 
 open(DST, "wb").write(bytes(b))
 
@@ -50,5 +51,5 @@ print(f"hactive={hactive} hblank={HB} htotal={hactive + HB}")
 print(f"vactive={vactive} vblank=110 vtotal={vactive + 110}")
 print(f"dclk={CLK} pclk={pclk} target_burst={bitrate} ratio=100%")
 print(f"refresh={CLK / (hactive + HB) / (vactive + 110):.3f} Hz")
-print(f"checksum byte=0x{b[CK]:02x}  header sum={sum(b[0:0x20]) & 0xFF}")
+print(f"checksum byte=0x{b[CK]:02x}  whole-file sum={sum(b) & 0xFF}")
 print(f"written: {DST}")
