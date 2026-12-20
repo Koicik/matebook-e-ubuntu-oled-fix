@@ -267,3 +267,83 @@ open('/lib/firmware/vbt_custom.bin','wb').write(bytes(b))
 
 - 改内核：`configure_dual_link_mode()` 里的 `dl_buffer_depth = hactive/2`（本机 = 1280）是硬编码的，改成更小的值可能缩短右半边的缓冲延迟。i915 在本机是**模块**（`CONFIG_DRM_I915=m`），可以只重编 `i915.ko`，不必全量编译内核。
 - 降 bpp（RGB565）以减少每行位数，理论上能让右半边提前 1/3 到达，但 OLED 渐变会出色带，且面板 COLMOD 未必接受。
+## 10. 链路速率阶梯：把 DSI 压到面板上限
+
+第 9 章只验证了「越快越好」和「约 2.0 Gbps 上限」这两个粗结论。这一章把 2.0–2.5 Gbps 之间按 ratio 单步（0.0087 Gbps）扫了一遍，找到真正的硬上限，并记录了过程中一个很坑的问题。
+
+### 10.1 换算链条（源码依据）
+
+`drivers/gpu/drm/i915/display/intel_dsi_vbt.c` 里，双链路 FRONT_BACK 的起始 pclk 是 `mode->clock / 2`，随后：
+
+```c
+bitrate = intel_dsi_bitrate(intel_dsi);          /* = pclk * bpp / lane_count */
+burst_mode_ratio =
+    DIV_ROUND_UP(mipi_config->target_burst_mode_freq * 100, bitrate);
+intel_dsi->pclk = DIV_ROUND_UP(intel_dsi->pclk * burst_mode_ratio, 100);
+```
+
+本机 `bpp=24`、`lane_count=4`、`mode->clock=291594`，所以：
+
+- 起始 pclk = 145797（每通道）
+- ratio 每 +1，pclk +1458，单通道链路 +0.0087 Gbps
+- 用多条实测点反推 `bitrate` 落在 434k–438k，取 **435.4k** 换算误差不超过一个 ratio 步进
+
+`链路速率 = pclk × 24 ÷ 4 = pclk × 6`。注意 pclk 是向上取整的，实测值会比公式值高几 kHz，属正常。
+
+### 10.2 实测阶梯
+
+同一台机器、同一 VBT 基底，**只改 `target_burst_mode_freq` 这一个 u32**：
+
+| target_burst_mode_freq | 观测 pclk | 单通道链路 | 现象 |
+|---|---|---|---|
+| 996 000（原始 v1） | 332 418 | 1.994 Gbps | 只有极快滑动才看得出接缝 |
+| 1 050 000 | 352 830 | 2.117 Gbps | 比 v1 好一点 |
+| 1 127 000 | 376 158 | 2.257 Gbps | 明显更好，稳定 |
+| **1 138 900** | **381 990** | **2.292 Gbps** | **最佳档，滑动无接缝，稳定** |
+| 1 153 000 | 384 906 | 2.309 Gbps | 花屏、闪屏 |
+| 1 240 000 | 414 064 | 2.484 Gbps | 大块彩色雪花（链路误码） |
+
+结论：**2.292 到 2.309 只差 0.74% 就翻车**。这不是线性劣化，而是 DSI PHY / 面板锁频的硬上限，继续往上加没有意义。日常使用取 2.292 Gbps。
+
+旁证：同一份 VBT 在 6.8 内核下 `found` 值同样是 332418，说明链路速率只由 VBT 的 target 决定，与内核版本无关；不同内核版本的观感差异来自水位/边界处理，不是速率。
+
+### 10.3 一个必须记住的坑：手写 menuentry 漏 `initrd` 行
+
+**现象**：开机紫屏 `KERNEL PANIC!` + `VFS: Unable to mount root fs on unknown-block(0,0)`，重启后换内核可进系统。
+
+**真实原因**：手写的实验引导项只写了 `linux` 行，**漏了 `initrd` 行**。内核启动了但没有 initramfs，自然找不到 nvme 上的根分区。
+
+**误判代价**：很容易先怀疑 `update-initramfs` 把 initrd 弄坏了，白查一轮。实际上 initrd 完全正常——`lsinitramfs` 列出 2061 个条目、`exit=0`、`nvme.ko.zst` 都在、`/` 也有 425G 空闲。
+
+**检查方法**：
+
+```sh
+awk '/menuentry .你的标题/,/^}/' /boot/grub/grub.cfg   # 有没有 initrd 行
+```
+
+自己写 `/etc/grub.d/4x_xxx` 时，`linux` 行和 `initrd` 行必须成对出现，标题里带中文也别用双引号混 `f-string` 拼，容易被替换搞出半截标题导致 `GRUB_DEFAULT` 匹配不上。
+
+### 10.4 最终落地配置
+
+- 默认项：`Ubuntu 7.0 主力 DSI 2.292G`，`i915.vbt_firmware=vbt_r262.bin`，target 1 138 900
+- `GRUB_DEFAULT=saved` + `grub-set-default`，其余档位收进 `submenu`，菜单不再冗长
+- 固件要**同时**放 `/lib/firmware/` 和写进 initramfs（`/etc/initramfs-tools/hooks/` 里 `copy_file`），否则早期 KMS 加载 i915 时取不到 VBT，会退化成黑屏或原版参数
+- 换档验证只需要一条：`journalctl -k -b 0 | grep pixel_rate`，看 `found` 值即可
+
+### 10.5 生成脚本
+
+```python
+import struct
+src = open('/lib/firmware/vbt_video.bin', 'rb').read()   # 已改好的视频模式基底
+TBF = 4262        # target_burst_mode_freq 的偏移
+CK  = 0x1a        # 校验和字节
+
+def mk(target, out):
+    b = bytearray(src)
+    struct.pack_into('<I', b, TBF, target)
+    b[CK] = 0
+    b[CK] = (0x100 - (sum(b) & 0xFF)) & 0xFF
+    open(out, 'wb').write(bytes(b))
+
+mk(1138900, '/lib/firmware/vbt_r262.bin')   # 2.292 Gbps 主力档
+```
