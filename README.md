@@ -154,3 +154,116 @@ sudo update-initramfs -u -k 6.8.0-155-generic && sudo update-grub
 - PowerShell 里传 ssh 参数必须用数组 `@('-i',$f,...)` + `& ssh @a`，字符串拼接会被当成身份文件名然后卡住。
 - `C:\Users\<用户名>\.ssh\` 的 ACL 曾被错误的 `icacls` 写坏（用户名变量为空导致写成 `<本机名>\:(F)`），密钥统一放 `%TEMP%\<密钥目录>\` 下，并先用 `[System.Security.Principal.WindowsIdentity]::GetCurrent().Name` 取真实身份。
 - 内嵌 `sudo` 的脚本里**绝不能** `systemctl restart systemd-logind`，会直接杀掉图形会话黑屏。
+
+---
+
+## 九、第二阶段：右半屏"果冻/滞后"的追查（v1→v4 全部实测）
+
+屏幕点亮之后暴露出的第二个问题：**快速左右滑动时，右半边在正中接缝处比左半边晚约一帧**，画面像被拉出一条约 1 像素宽的横向错位缝；手指停下来后右半边会"顿一下"再追平。
+
+### 9.1 关键推翻：`video_transfer_mode` 只是个"骗时钟"的开关
+
+早先以为 v1（保留 BURST 枚举）和 v2（清掉该枚举）的差别是"传输模式语义"。**实测和源码都否掉了这个假设。**
+
+`drivers/gpu/drm/i915/display/icl_dsi.c` 的 `gen11_dsi_configure_transcoder()` 里，OP_MODE 的 switch **只有两个 case**：
+
+```c
+switch (intel_dsi->video_mode) {
+case VIDEO_MODE_NON_BURST_SYNC_PULSE: ...
+case VIDEO_MODE_NON_BURST_SYNC_EVENTS: ...
+default:
+    MISSING_CASE(intel_dsi->video_mode);   /* BURST(3) 与 0 都掉到这里 */
+    fallthrough;                            /* → 实际按 SYNC_EVENTS 跑 */
+}
+```
+
+也就是说 **i915 在 ICL+ 上根本不支持 BURST 传输语义**，写 3 只是触发 `Missing case` 告警，然后落到 `SYNC_EVENTS`。
+
+BURST 枚举真正的作用在 `intel_dsi_vbt.c:813-841`：它让 `pclk` 乘以 burst ratio，而 `burst_mode_ratio = 目标频率 / 当前实际 bitrate × 100`。**所以这个字段的真实功能是"把 DSI 链路时钟抬高"，不是"换传输模式"。**
+
+### 9.2 实测三档链路速率
+
+用 `journalctl -k -b -N | grep pixel_rate` 读内核 verify 报出的实际值（`afe_clk = pixel_rate × bpp ÷ lane_count`）：
+
+| 变体 | `target_burst_mode_freq` | 实际 pixel_rate | 链路速率/通道 | 现象 |
+|---|---|---|---|---|
+| v1（默认） | 996 000 | 332 418 | **1.99 Gbps** | 正常滑动无感，只有极快左右滑动才有缝 |
+| v2（非突发回退） | 不用该字段 | 145 797 | **0.87 Gbps** | 缝明显 |
+| 2.10G（新增） | 1 050 000 | 350 000（预期） | **2.10 Gbps** | 待测 |
+| 2.48G | 1 240 000 | 414 064 | **2.48 Gbps** | 满屏彩色雪花 = 链路误码 |
+| 4G 高突发 | 2 000 000 | 667 752 | **4.00 Gbps** | 全黑，零错误码（纯物理超限） |
+
+日志原文：
+
+```
+mismatch in pixel_rate (expected 291594, found 332418)   # v1
+mismatch in pixel_rate (expected 291594, found 414064)   # 2.48G
+mismatch in pixel_rate (expected 291594, found 667752)   # 4G
+```
+
+**结论：可用上限约 2.0 Gbps**（Tiger Lake DSI 规格 2.5 Gbps/通道，但 combo PHY 的 TX 均衡参数在 i915 里是写死的，抬高到 2.4 以上就开始误码）。链路越快，一行像素越早送完，右半边的滞后越短——这是唯一有效的变量。
+
+### 9.3 三条实验路线全部撞墙
+
+**① 命令模式（`is_cmd_mode=1`）→ 花屏 + 卡死**
+
+i915 走 `CMD_MODE_TE_GATE | TE_SOURCE_GPIO`，靠 TE 信号让面板按行取数。源码注释自己写着 `FIXME` 和"假设 TE 接在 UTIL_PIN 上"，从代码里推不出 TE 的真实引脚映射。实测结果：**画面错位花屏，随后卡住**。
+
+**② 接缝重叠（`pixel_overlap=4`）→ 内核崩**
+
+`gen11_dsi_set_transcoder_timings()` 里 `hactive += intel_dsi->pixel_overlap`，同时 `configure_dual_link_mode()` 把 `dl_buffer_depth = hactive/2 + pixel_overlap`。改成 4 之后内核直接报时序非法：
+
+```
+mismatch in hw.pipe_mode.crtc_htotal      (expected 2842, found 2720)
+mismatch in hw.pipe_mode.crtc_hsync_start (expected 2762, found 1380)
+mismatch in hw.pipe_mode.crtc_hsync_end   (expected 2802, found 1400)
+mismatch in hw.pipe_mode.crtc_vtotal      (expected 1710, found 1800)
+```
+
+后续 atomic commit 连锁失败，内核崩溃重启。**这个字段在这块面板上不能用。**
+
+**③ 单链路（`dual_link=0`）→ 黑屏 + flip_done 超时**（早期已验，`SPLITTER + 左右 DL 缓冲`是这条链路的必需环节）
+
+### 9.4 剩下那一帧差在哪
+
+VBT 的 `port_desc` 里有个 `port_sync`（双 DSI 端口同步位）。翻遍 i915 源码：**只在 `intel_vbt_defs.h` 的结构体里定义，没有任何一处代码读它**。也就是说"两个 DSI 端口的帧相位对齐"这件事，驱动根本没实现。
+
+右半边的固定一帧滞后，最可能就是两个端口帧相位没锁在一起（静态画面看不出来，一动就露）。**这层没有 VBT 级开关，只能改内核。**
+
+### 9.5 目前可用的档位
+
+| GRUB 菜单项 | VBT | 链路速率 | 状态 |
+|---|---|---|---|
+| `Ubuntu`（默认） | v1 | 1.99 Gbps | 正常，最佳 |
+| `Ubuntu 7.0 试验 链路2.10G` | 2.10G | 2.10 Gbps | 待测 |
+| `Ubuntu 7.0 非突发 (回退)` | v2 | 0.87 Gbps | 正常，缝更明显 |
+| `Ubuntu 7.0 试验 同步脉冲` | v3 | 0.87 Gbps | 正常，无改善 |
+| ~~高突发 4G / 命令模式 / 接缝重叠4~~ | — | — | 已从菜单移除（黑屏 / 花屏 / 崩溃） |
+
+### 9.6 改 VBT 的通用脚本
+
+```python
+import struct, hashlib
+base = bytearray(open('/lib/firmware/vbt_orig.bin','rb').read())
+vsz  = struct.unpack_from('<H', base, 0x18)[0]     # 总长
+b    = bytearray(base[:vsz])
+GEN, PD, TBF = 4253, 4257, 4262                    # general_params / port_desc / target_burst_mode_freq
+
+def fixck(x):                                      # 重算 0x1a 校验和
+    x[0x1a] = 0
+    x[0x1a] = (0x100 - (sum(x) & 0xFF)) & 0xFF
+
+g = struct.unpack_from('<I', b, GEN)[0]
+g = (g & ~(1 << 5)) | (3 << 6)      # bit5 is_cmd_mode=0（点亮必需）；bit[7:6]=3 借 burst 比例抬链路
+struct.pack_into('<I', b, GEN, g)
+struct.pack_into('<I', b, TBF, 1050000)            # 目标 2.10 Gbps/通道
+fixck(b)
+open('/lib/firmware/vbt_custom.bin','wb').write(bytes(b))
+```
+
+**换算公式**（实测反推）：`比例% = target / 437391 × 100`；`pclk = 145797 × 比例 ÷ 100`；`链路速率 = pclk × 24 ÷ 4`。
+
+### 9.7 还没试的方向
+
+- 改内核：`configure_dual_link_mode()` 里的 `dl_buffer_depth = hactive/2`（本机 = 1280）是硬编码的，改成更小的值可能缩短右半边的缓冲延迟。i915 在本机是**模块**（`CONFIG_DRM_I915=m`），可以只重编 `i915.ko`，不必全量编译内核。
+- 降 bpp（RGB565）以减少每行位数，理论上能让右半边提前 1/3 到达，但 OLED 渐变会出色带，且面板 COLMOD 未必接受。
