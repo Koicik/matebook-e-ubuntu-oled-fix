@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+# MateBook E 合盖休眠守护
+#
+# 背景：这块 DSI 面板没有 EDID（/sys/class/drm/card0-DSI-1/edid 为 0 字节），
+# deepin 的显示守护认不出"内置屏"，收到合盖事件后直接早退：
+#   daemon/display: manager_lid.go:120: Lid event, but no builtin monitor found
+# 同时它自己以 block 模式抑制了 logind 的 handle-lid-switch，于是系统层面也没人处理。
+# 本守护绕开 deepin，直接读 evdev 的 SW_LID，二次校验 /proc 状态后调用 suspend。
+import glob, os, struct, subprocess, sys, time
+
+FMT = struct.Struct('llHHi')          # struct input_event（x86_64：timeval 两个 long + type/code/value）
+EV_SW, SW_LID = 5, 0
+DEBOUNCE = 1.5                        # 秒，避开合盖开关抖动
+
+def log(msg):
+    print(time.strftime('%Y-%m-%d %H:%M:%S'), msg, flush=True)
+
+def lid_state():
+    for p in glob.glob('/proc/acpi/button/lid/*/state'):
+        try:
+            with open(p) as f:
+                return f.read().strip().split(':')[-1].strip()
+        except OSError:
+            pass
+    return None
+
+def find_event_node():
+    blocks = open('/proc/bus/input/devices').read().split('\n\n')
+    for b in blocks:
+        if 'Lid Switch' not in b:
+            continue
+        for line in b.splitlines():
+            if line.startswith('H: Handlers='):
+                for tok in line.split('=')[1].split():
+                    if tok.startswith('event'):
+                        return '/dev/input/' + tok
+    return None
+
+def main():
+    node = find_event_node()
+    if not node:
+        log('未找到 Lid Switch 事件节点，退出')
+        return 1
+    log('监听 %s（初始状态: %s）' % (node, lid_state()))
+    fd = os.open(node, os.O_RDONLY)
+    try:
+        while True:
+            data = os.read(fd, FMT.size * 64)
+            for off in range(0, len(data) - FMT.size + 1, FMT.size):
+                _s, _us, etype, code, value = FMT.unpack(data[off:off + FMT.size])
+                if etype != EV_SW or code != SW_LID:
+                    continue
+                log('SW_LID 事件 value=%d' % value)
+                if value != 1:              # 只处理"合上"
+                    continue
+                time.sleep(DEBOUNCE)
+                st = lid_state()
+                if st != 'closed':
+                    log('去抖后状态为 %s，忽略' % st)
+                    continue
+                log('确认合盖，执行 systemctl suspend')
+                r = subprocess.run(['/usr/bin/systemctl', 'suspend'])
+                log('suspend 返回码 %d' % r.returncode)
+                time.sleep(3)               # 等唤醒后的抖动过去
+                log('唤醒后盖子状态: %s' % lid_state())
+    finally:
+        os.close(fd)
+
+if __name__ == '__main__':
+    sys.exit(main())

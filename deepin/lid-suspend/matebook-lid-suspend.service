@@ -1,0 +1,16 @@
+[Unit]
+Description=MateBook E 合盖休眠（DSI 无 EDID 导致 deepin 不处理合盖）
+Documentation=https://github.com/Koicik/matebook-e-ubuntu-oled-fix
+After=multi-user.target systemd-logind.service
+Conflicts=hibernate.target hybrid-sleep.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/matebook-lid-suspend
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

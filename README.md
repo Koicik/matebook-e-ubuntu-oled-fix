@@ -679,3 +679,120 @@ sudo cat /sys/kernel/debug/dri/0/i915_display_info | head -6 # 看 adjusted_mode
 3. **不要手动替换 `i915.ko`**。这一版方案全程用原厂模块，一旦有人往 `/lib/modules` 塞自编译模块，内核一升级就会 DKMS/签名两头踩坑。
 
 安装方式：`sudo bash deepin/install-autoheal.sh`（会以当前系统已生效的文件为母本快照）。日志在 `/var/log/matebook-oled-fix.log`，手动触发 `sudo matebook-oled-fix-apply`。
+---
+
+## 第十三章：升级到 6.18 滚动内核（2026-12-21）
+
+### 13.1 为什么升内核
+
+deepin 27（25 直升）官方规划页写的是 2026 年 12 月、状态【规划中】；论坛 12-15 开内测、12-18 推 Beta2，需论坛等级 ≥4，入口在「控制中心 → 系统更新 → 更新设置 → 高级设置」。进不去内测，于是改为只升内核试水——这套显示修复是纯 VBT 数据 + i915 时序，内核越新越可能自带修复，风险也比整系统内测低得多。
+
+### 13.2 源里有什么
+
+`community-packages.deepin.com/beige/ crimson` 上 6.6 分支已到顶（`6.6.159-amd64-desktop-hwe` 就是最新），另有 `-amd64-desktop-rolling` 的 6.12.x / 6.18.x。选 `6.18.63-amd64-desktop-rolling`（包版本 25.01.01.42，安装体积约 210 MB），**与 6.6 并存，不卸载任何东西**。
+
+### 13.3 升级前先留退路
+
+```bash
+# GRUB 菜单等待 1s → 5s：新内核起不来时来得及手选旧内核
+sudo sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=5/' /etc/default/grub
+grep -q '^GRUB_TIMEOUT_STYLE' /etc/default/grub || echo 'GRUB_TIMEOUT_STYLE=menu' | sudo tee -a /etc/default/grub
+sudo update-grub
+sudo cp /etc/default/grub /root/matebook-deepin-backup/grub.before-kernel618
+```
+
+### 13.4 安装
+
+```bash
+sudo apt-get update
+sudo apt-get install -y linux-image-6.18.63-amd64-desktop-rolling linux-headers-6.18.63-amd64-desktop-rolling
+```
+
+DKMS 会用 MOK 签名重建 `deepin-anything`，日志里能看到签名流程跑完。
+
+### 13.5 重启前四项验证（别省）
+
+| 检查 | 命令 | 期望 |
+|---|---|---|
+| 新 initrd 含三份 VBT | `lsinitramfs /boot/initrd.img-6.18.63-amd64-desktop-rolling \| grep -i vbt` | 3 行 |
+| 新内核 i915 五个参数都在 | `sudo modinfo -k 6.18.63-amd64-desktop-rolling i915 \| grep parm` 里含 `enable_psr/enable_fbc/enable_dc/nuclear_pageflip/vbt_firmware` | 5 个都有 |
+| i915 是模块不是内置 | `sudo grep CONFIG_DRM_I915= /boot/config-6.18.63-amd64-desktop-rolling` | `=m` |
+| 默认启动项指向 6.18 | `grep -n "vmlinuz-6" /boot/grub/grub.cfg` | 默认项是 6.18 |
+
+> **坑：`modinfo` 必须 root。** 用普通用户跑 `modinfo -k 6.18…` 读不到 `/lib/modules` 的模块索引，会看到"五个参数全缺失"的假象。本人当场误判过一次，换 root 复核才确认全在。
+
+### 13.6 重启后实测结果
+
+| 项目 | 6.6.159 | 6.18.63 |
+|---|---|---|
+| `vbt_firmware` 参数 | `vbt_60h.bin` | `vbt_60h.bin` |
+| 时序 | `60 381990 2560 2762 2802 3722 1600 1615 1630 1710` | **完全一致** |
+| i915 ERROR/WARNING 计数 | 9（含 `DSI link not ready`） | **0** |
+| 背光 | `intel_backlight` | `intel_backlight`（4095/4095，唤醒后自动恢复） |
+| 触摸 / 笔 | `HID 12d1:10b8` | Touchpad / Stylus / Mouse / Keyboard 全在 |
+| 无线 / 传感器 / 音频 | — | `iwlwifi`、`intel_ish_ipc`、`hid_sensor_accel_3d`、`sof-hda-dsp` 全加载 |
+| 升级自愈自检 | `状态正常，无需改动` | `状态正常，无需改动` |
+
+启动耗时 35.3s（firmware 6.4 + loader 17.4 + kernel 3.7 + userspace 7.8），loader 段里含着留给手选的 5s 菜单窗口。
+
+### 13.7 一条必知的无害警告
+
+```
+Missing case (intel_dsi->video_mode == 3)
+WARNING: CPU: … at drivers/gpu/drm/i915/display/icl_dsi.c:780 gen11_dsi_configure_transcoder
+```
+
+**开机第一帧就有**，每次点亮屏幕/唤醒各来两条，跟睡眠无关。原因：VBT 里 `is_cmd_mode` 已清零，但原厂的 `video_transfer_mode=3` 没动，6.18 把它映射到枚举第 3 项，落进 `switch` 的 `default` 报 MISSING_CASE。
+
+画面、时序、背光全部正常，说明 DSI 的 timing 寄存器由 `gen11_dsi_set_transcoder_timings` 那条路径写入，不依赖这个分支。**结论：不动它。** 这一版时序是逐字对齐 Ubuntu 基线的，改 `video_transfer_mode` 有把 2.292 Gbps 双链路带偏的风险，收益为零。
+
+### 13.8 回退
+
+- 临时：重启进 GRUB，选第 4 项 `…, Linux 6.6.159-amd64-desktop-hwe`
+- 永久：`sudo apt remove linux-image-6.18.63-amd64-desktop-rolling linux-headers-6.18.63-amd64-desktop-rolling`，之后可把 `GRUB_TIMEOUT` 改回 1
+
+---
+
+## 第十四章：合盖不休眠
+
+### 14.1 现象
+
+合上盖子什么都不发生：不睡、不关屏，机器继续跑。
+
+### 14.2 排查链（四层，缺一层就解释不通）
+
+| 层 | 读数 | 结论 |
+|---|---|---|
+| logind 配置 | `/etc/systemd/logind.conf`：`HandleLidSwitch=ignore` | systemd 被明确要求不处理合盖 |
+| 抑制锁 | `systemd-inhibit --list` 里有 `org.deepin.dde.Power1 … handle-lid-switch … block` | deepin 抢了处理权，logind 更不会动手 |
+| deepin 显示守护 | `daemon/display: manager_lid.go:120: Lid event, but no builtin monitor found` | deepin 收到事件后**早退**，既不关屏也不睡 |
+| 面板信息 | `/sys/class/drm/card0-DSI-1/edid` = **0 字节** | DSI 面板没有 EDID，deepin 无法把它标记成"内置屏" |
+
+链条串起来：**EDID 为空 → 认不出内置屏 → `manager_lid.go` 提前 return → deepin 什么都不做；但它已经 block 了 logind → 系统层面也没人做。**
+
+顺带确认 deepin 没留开关：`org.deepin.dde.daemon.power` 的 dconfig 里只有休眠延时一类键（`linePowerSleepDelay` 等），**没有** `lidSwitchAction` / `lidIsPresent`。
+
+### 14.3 为什么不去硬改 logind
+
+`HandleLidSwitch=suspend` 会被那把 block 抑制锁挡住，而抑制锁是 deepin 自己注册的，没有配置项能撤。硬绕（杀进程、清锁）会连带破坏它的锁屏与延时逻辑，得不偿失。所以选择自己接管。
+
+### 14.4 做法：evdev 守护 + 二次校验
+
+`deepin/lid-suspend/matebook-lid-suspend`：直接读 `/dev/input/eventX` 的 `SW_LID`，看到"合上"后**等 1.5 秒再读一次 `/proc/acpi/button/lid/*/state`**，仍为 `closed` 才 `systemctl suspend`。
+
+去抖不是多余的：deepin 自己的日志里就出现过 1 秒内 `closed → open → closed` 的来回抖动（`manager_lid.go:45/52` 交替），这种抖动如果直接拿来触发，会出现"一盖就秒醒"。
+
+### 14.5 验证
+
+| 测试 | 手段 | 结果 |
+|---|---|---|
+| 睡眠 / 唤醒 | 桌面 → 电源 → 待机，按电源键唤醒 | `PM: suspend entry (s2idle)` → `PM: suspend exit`，唤醒后时序仍为 `… 3722 …`，背光自动回 4095，无 i915 错误 |
+| 合盖 | 合盖 → 睡眠 → 电源键唤醒 | 见下方实测记录 |
+
+### 14.6 边界
+
+- **外接显示器时合盖也会睡。** deepin 原设计是"有外接屏就只关内屏"，这里做不到——它认不出内屏，自然分不清谁是谁。要"合盖只关内屏不睡"得另写一套。
+- 守护是 `Restart=always`，脚本异常退出 3 秒后自起。
+- 与升级自愈机制相互独立：自愈管显示，守护管合盖，互不依赖。
+
+安装：`sudo bash deepin/install-lid-suspend.sh`。
