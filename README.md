@@ -1006,3 +1006,81 @@ usb 3-3: device not accepting address 87, error -71
 **唯一可行路径**：拆机接入 SWD（ST-Link）擦除 flash 或重写正确镜像。指纹模块位于侧边电源键位置，需寻找 `SWDIO / SWCLK / BOOT0` 测试点。
 
 **教训**：改写固件前应先用小范围（如 4KB）验证能否正常跳转，确认可用后再全量写入。本次全量擦写覆盖掉了唯一可恢复的状态。
+
+### 15.17 USB 层抓包、PCI 级断电重启与卡死根因坐实（2026-12-21 补测）
+
+设备卡死后用 `usbmon`（`/sys/kernel/debug/usb/usbmon/3u`）抓 Bus 3 的 URB，配合端口 `disable/0` 与 xHCI 控制器 PCI 层 `remove/rescan` 做了两轮实测。
+
+**一、USB 事务层实况**
+
+抓包只捕获到地址 0 上的枚举尝试，且 URB 被取消、零字节返回：
+
+```
+ffff8a258e611a80 C Ci:3:000:0 -2 0
+ffff8a258e611a80 S Ci:3:000:0 s 80 06 0100 0000 0040 64
+```
+
+`s 80 06 0100 0000 0040 64` = `GET_DESCRIPTOR(DEVICE)`，请求 64 字节；`-2` = `-ENOENT`，即 URB 被取消，`Ci` 行没有任何 `= xx` 数据段。**设备在地址 0 上连设备描述符都不返回。**
+
+dmesg 里两种错误交替出现，把设备状态分成了两层：
+
+- `device descriptor read/64, error -110` — 控制传输完全无响应（超时）
+- `device not accepting address N, error -71` — `-EPROTO`，设备 ACK 了 SETUP 却对 `SET_ADDRESS` 回 STALL
+
+**结论**：USB 物理层（D+ 1.5k 上拉、SIE 能 ACK SETUP）仍在工作，固件侧完全不处理标准请求。这不是"线断了"，是 CPU 跑飞。
+
+**二、PCI 层 remove/rescan：让端口 VBUS 真正断一次电**
+
+此前只试过 `xhci_hcd` 驱动层 `unbind/bind`，这次直接拔 PCI 设备：
+
+```bash
+echo 1 > /sys/bus/pci/devices/0000:00:14.0/remove
+sleep 6
+echo 1 > /sys/bus/pci/rescan
+```
+
+结果：
+
+- xHCI 重新 probe 成功，HID `12d1:10b8`（键盘/触控板/手写笔）与蓝牙 `8087:0026` 全部恢复
+- 指纹设备**确实重新上电枚举了一次**，设备号从 114 重置为 **3**
+- 但仍然立刻失败：`new full-speed USB device number 3` → `Timeout while waiting for setup device command` → `Device not responding to setup address` → `error -71`
+
+**三、连续 8 次断电重启：无启动失败计数**
+
+在同一会话内做 8 轮 `remove/rescan`，每轮等待 5 秒后检查 `lsusb | grep 27c6`：
+
+```
+第 1...8 次：末条均为 usb 3-3: new full-speed USB device number 3
+收尾 lsusb：无 27c6:5105
+```
+
+**8 次全部失败，`27c6:5105` 一次都没出现过。** 说明 bootloader **没有"连续启动失败 N 次就停在 IAP"的计数器**，或者它的跳转发生得比 USB 枚举还快，根本不给主机留窗口。这一条同时证伪了"多关几次机也许能回来"的猜测。
+
+**四、卡死根因坐实：写进去的镜像只有一半**
+
+把三个数字对齐就能看清：
+
+| 项 | 值 |
+|---|---|
+| 实际写入范围 | `0x00000 .. 0x1F000` = 126,976 字节（124 KB） |
+| 镜像头里的 RESET 向量 | `0x0803C309` → flash 偏移 **0x3C309 = 246,537** |
+| 完整镜像长度 | 246,537 字节（`GF_ST411SEC_APP_12609.bin`） |
+
+**RESET 落在 0x3C309，而只写到 0x1F000。** 跳转目标是一段从未写入的空白 flash，读出 `0xFFFFFFFF`，Thumb 解码为未定义指令，立刻 HardFault。
+
+这也解释了当时那个"反常"现象：`0xf4 CHECK_FIRMWARE(0, 0x1f000)` 返回通过。**它只校验了前 124 KB，而那 124 KB 确实是自洽的**。CRC 对得上不代表镜像完整。
+
+**所以真正的问题不是"22 字节头错位"，而是"只写了前一半"。** 头部格式（15.12）和缺 279 字节（15.14）是两个独立缺陷，但直接致死的是这一个：镜像不完整。
+
+**五、恢复时必须满足的条件**
+
+1. 必须写满 **246,537 字节**（`0x00000..0x3C309`），不是 124 KB
+2. 后半段（`0x1F000` 之后）不能用 `0xf0`，需另找通道（`0x90 UPLOAD_CONFIG_MCU` 或未识别命令）
+3. 写入前先用 4 KB 试跳验证，通过后再全量
+4. 当前设备已无法进入 IAP，上述写入只能在**恢复 IAP 之后**执行
+
+**六、当前唯一可行路径**
+
+拆机接 SWD（ST-Link V2）擦除 flash 或直接写入完整镜像。指纹模块在侧边电源键位置，需定位 `SWDIO / SWCLK / BOOT0 / GND / 3V3` 测试点。
+
+**至此 host 侧软件手段已穷尽**：端口 disable/rewake、xHCI unbind/bind、PCI remove/rescan（含 8 次连续）、ACPI `_PS3`、整机冷启动、`old_scheme_first`、微秒级抢 IAP 窗口，全部无效。根因是镜像不完整导致每次上电必跳空白区，任何"重启类"操作只会重复这一流程。
