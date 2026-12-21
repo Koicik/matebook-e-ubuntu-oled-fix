@@ -816,3 +816,133 @@ WARNING: CPU: … at drivers/gpu/drm/i915/display/icl_dsi.c:780 gen11_dsi_config
 - 与升级自愈机制相互独立：自愈管显示，守护管合盖，互不依赖。
 
 安装：`sudo bash deepin/install-lid-suspend.sh`。
+---
+
+## 第十五章：指纹 27c6:5105 的逆向记录（结论：Linux 侧暂不可支持）
+
+本章记录的是**做过什么、拿到什么证据、卡在哪里**，不是"怎么装"。结论先给：**在可预见的工作量内，这颗传感器在 Linux 上跑不起来**；想用指纹，只能走"Windows 虚拟机 + USB 直通"。
+
+### 15.1 设备形态
+
+- USB ID `27c6:5105`（Shenzhen Goodix），序列号 `00000000001A`，挂在 `Bus 003`。
+- 复合设备，两个接口：
+  - 接口 0：CDC Comm，中断 IN `0x82`（8 字节，bInterval 16）
+  - 接口 1：CDC Data，批量 OUT `0x01`（64 字节）、批量 IN `0x81`（64 字节）
+- CDC 描述符齐全（ACM / SubClass 1 / Protocol 1 / Call Management→接口 1 / Union 0→1），所以 Linux 会把它认成串口，而不是"指纹设备"。
+- `fprintd-list` 报 `No devices available`，属正常：libfprint 里没有任何驱动认领它。
+
+### 15.2 Windows 侧驱动取证
+
+从 Windows Update 取到官方包 **Goodix FP - Biometric 1.1.126.15**（updateID `7c567f31-cadd-433b-8b75-1c4a0a4348ae`），解出 9 个文件。关键信息：
+
+- `gfusb.dll` 是 UMDF2 驱动（唯一导出 `FxDriverEntryUm`），USB 走 WUDF 而不是 WinUSB；导入只有 KERNEL32/ADVAPI32/CRYPT32/api-ms-win-power-*/ntdll。
+- PDB 路径指向 Goodix **Milan** 家族（`MilanWatt` / `MilanSpi`）。
+- 内嵌完整 **mbedTLS**，设备侧是 **TLS 服务端**，协商的套件只有 `TLS-PSK-WITH-AES-128-CBC-SHA256` / `TLS-PSK-WITH-AES-128-GCM-SHA256`。
+- 也就是说：**USB 上跑的是 PSK-TLS，不是明文指令**。这一点决定了后面所有的失败。
+
+### 15.3 帧格式（已在真机上验证）
+
+反汇编 `UsbSendDataToDevice`（`0x5ebd4`）还原出的封装，并用真实设备回包交叉验证过：
+
+```
+头 4 字节： [0]=0xA0|nibble
+            [1..2]=u16LE 正文长度
+            [3]=(b0+b1+b2)&0xFF
+正文：      [cmd]
+            [len+1 u16LE]
+            [data ...]
+            [尾：0x88（明文） 或 累加和]
+整包按 64 字节分块写 0x01
+```
+
+命令字编码：`cmd = (group<<4) | (op<<1)`，所以命令字节恒为偶数（`group` 0x01–0x0f）。
+
+### 15.4 命令表（从 65 个调用点提取出 27 条）
+
+用 `.pdata` 定界 + 交叉引用，把 `SendCmd(ctx, ?, group, op, len, ...)` 的所有调用点扫出来，得到驱动实际会发的命令：
+
+| cmd | group/op | 载荷长度 | 说明（推断） |
+|---|---|---|---|
+| 0x40 / 0x60 / 0x70 | 04/00 06/00 07/00 | 变长 | 数据通道 |
+| 0x82 | 08/01 | 5 | 设置参数 |
+| 0x90 / 0x92 / 0x96 / 0x98 / 0x9a | 09/00..05 | 0/0/2/8/变长 | 采集/控制 |
+| 0xa0 / 0xa2 / 0xa4 / 0xa6 / 0xa8 / 0xac / 0xae | 0a/00..07 | 变长/2/0/2/变长/5 | 图像与匹配 |
+| 0xd0 / 0xd2 / 0xd4 / 0xd8 | 0d/00,01,02,04 | 2/2/2/2 | 初始化握手 |
+| 0xe0 / 0xe4 / 0xe6 / 0xee | 0e/00,02,03,07 | 变长/0/2/2 | MCU 状态、版本 |
+| 0xf0 / 0xf4 | 0f/00,02 | 变长/12 | 固件/配置 |
+
+其中 `0xe4`（group 0x0e / op 0x02）对应 `MCU 状态`解析函数（`0x5d118`），日志格式串为
+`mcu state: version:%d, isPOVImageValid:%d, isTlsConnected:%d, isLocked:%d, captured_num:%d(%d), ...`——`isTlsConnected` 这个字段本身就说明了设备在等 TLS。
+
+### 15.5 真机探测结果（全部实测）
+
+- 全 0x00–0xFF 偶数命令字扫描（载荷 `01 00`）：**只有 0x1e 应答**。
+- 全命令字 + 空载荷扫描：**0 应答**。
+- 按 15.4 表里 27 条命令逐条"复位后单发"（避免互相污染）：**全部 0 应答**。
+- `0x1e`（group 01 / op 0f）需要载荷恰好是 `01 00` 才应答，回包：
+
+```
+a0 06 00 a6 | b0 03 00 | 1e 07 d2
+头校验自洽（A0+06+00=0xA6），正文 cmd=0xB0、数据=1e 07 d2
+```
+
+- 直接把裸 TLS ClientHello 写 `0x01`：无回包；把 ClientHello 套进 15.3 的帧格式、换 11 种命令头（0x1e/0x40/0x60/0x70/0x80/0x90/0xa0/0xa2/0xac/0xe0/0xf0）再发：**依然 0 回包**。
+
+### 15.6 PSK 引导链（这是真正卡死的地方）
+
+`0x3ee18` 是生产/配网流程，日志串连成一条完整链路：
+
+```
+0.generate random psk  → 1.seal psk  → 2.process encrypted psk  → 3.write to mcu
+```
+
+- 生成：`generate_rand` 取 32 字节 PSK（失败串 `generate_rand failed with error code 0x%x`）。
+- 封装：`gf_sgx_seal_data` → 内层 `gf_seal_data`（`0xbf50`）→ `0xc574`，输出 2040 字节上限、头部 TLV `0xBB010003`（字节序 `03 00 01 BB`），长度字段先填 `0x7f8` 再写实际值，整体对外层再按 4 字节对齐（日志 `remainder4 is not 0, add %d bytes`）。
+  名字里带 `sgx`，但实现是**驱动内的软件函数**（二进制里能找到 AES S 盒表），不是真的要 SGX 硬件。
+- 写入：`3.write to mcu`，把整包交给 MCU。
+
+结论：**PSK 是主机侧随机生成的**，但要让 MCU 接受，必须先过 `seal` + `process` 两段基于驱动内密钥的封装。这两段的密钥与算法没有完全还原，且即使还原，"过 TLS 之后"还有一整套应用层指令（15.4 表里那一堆）以及模板比对逻辑。
+
+### 15.7 为什么判定"移植级不可修"
+
+四道门，缺一道都白搭：
+
+1. **CDC 认领**：要自己写 USB 驱动/用户态栈，不能用 libfprint 现成的 MOC 驱动（`goodixmoc` 对 5105 零应答，已实测）。
+2. **TLS PSK**：设备是服务端，必须先有 PSK；PSK 由 seal/process 这段厂商密钥封装，未还原完。
+3. **应用层指令**：TLS 通了还要按 15.4 的表实现采集、上传图像、模板注册/比对。
+4. **匹配算法**：模板比对付费算法在 `AlgoChicago*.dll` / `AlgoMilan.dll` 里，没有开源对应物。
+
+前两条是"能不能连上"，后两条是"连上能不能用"。任何一条都够一个项目周期。
+
+### 15.8 已经试过、确认做不通的路（别再重复）
+
+- libfprint `goodixmoc`：加 ID 表 `27c6:5105`、认领接口 1、补 CDC `SET_LINE_CODING`/`SET_CONTROL_LINE_STATE` 之后，错误从 `submiturb failed errno=2` 变成 `transfer timed out`；用 pyusb 构造合法 CRC 轮询 MOC `GET_VERSION(0xD0)` 4 秒零字节 → 该固件不讲 MOC。
+- 10 种简单 framing 探针：零应答。
+- 裸 TLS ClientHello + 9 组 PSK/identity 组合（mbedTLS 客户端）：零 ClientHello 回应。
+- 512 种 vendor 控制请求：只有 `SET_CONFIGURATION` 被 ACK。
+- NOP（cmd 0x00）：无应答。
+
+### 15.9 想用指纹，怎么办
+
+- **可行**：Windows 虚拟机 + USB 直通（把 `27c6:5105` 整设备透传进去，指纹只在虚拟机里用）。成本是一个 Windows 镜像 + 一次直通配置。
+- **不可行**：等 deepin/内核侧出驱动。上游 libfprint 的支持列表里没有 5105，deepin 源里也没有对应包。
+- **不建议**：继续在真机上盲扫命令字或试写固件——后者有变砖风险，且即使写通也过不了 15.7 的第 3、4 道门。
+
+### 15.10 复现材料（在本机 `/root/fp-build/`）
+
+| 路径 | 用途 |
+|---|---|
+| `windrv/goodix5105.cab`、`windrv/ex/gfusb.dll` | 官方驱动与逆向对象 |
+| `re/peutils.py` | 纯 stdlib 的 PE 解析（节表/导入/导出/字符串） |
+| `re/rex.py` + `re/index.pkl` | 字符串↔代码交叉引用索引（93k 字符串 / 1197 函数） |
+| `re/fn.py`、`re/flist.py`、`re/anno.py` | 按函数定界反汇编 / 列边界 / 给 rip 常量加字符串注释 |
+| `re/gfusb.asm` | 全量反汇编（139,940 行） |
+| `re/cmds2.py` | 从调用点提取命令表（15.4 那张表就是它出的） |
+| `probe_frame.py`、`sweep.py`、`sweep2.py`、`sweep3.py`、`iso.py`、`tlswrap.py` | 真机发包探测（帧格式、命令扫描、单发隔离、TLS 套壳） |
+| `re/NOTES.md` | 帧格式与命令空间速查 |
+
+设备处于干净状态：`libfprint` 库已还原为原厂版本（md5 `ee7cd5e967b5cb8cf1be18aa6d0b23b3`），临时 polkit 规则已删除，`fprintd-list` 仍为 `No devices available`。
+
+### 15.11 摄像头（同一批硬件缺件的结论）
+
+前摄 8MP 为 SK 海力士 **HI846**（i2c `HYV0846:00`），后摄 13MP 为三星 **S5K3L6**，均直连 Intel **IPU6**（MIPI，非 UVC，`lsusb` 里没有摄像头）。内核自带的 `hi846.ko` 只有 OF 别名、没有 `acpi:HYV0846`，永远不会绑定；`/dev/video0` 只是 isys 的空壳节点，只报 Bayer 格式，`fuser` 证明没有进程真占用——所谓"被占用"是应用层拿不到可用格式后的误报。deepin 源里 `ipu6`/`icamerasrc`/`libcamhal` 零结果。**结论：同样属移植级，不建议投入。**
