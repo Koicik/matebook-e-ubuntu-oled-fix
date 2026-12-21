@@ -1084,3 +1084,59 @@ echo 1 > /sys/bus/pci/rescan
 拆机接 SWD（ST-Link V2）擦除 flash 或直接写入完整镜像。指纹模块在侧边电源键位置，需定位 `SWDIO / SWCLK / BOOT0 / GND / 3V3` 测试点。
 
 **至此 host 侧软件手段已穷尽**：端口 disable/rewake、xHCI unbind/bind、PCI remove/rescan（含 8 次连续）、ACPI `_PS3`、整机冷启动、`old_scheme_first`、微秒级抢 IAP 窗口，全部无效。根因是镜像不完整导致每次上电必跳空白区，任何"重启类"操作只会重复这一流程。
+
+### 15.18 GPIO / EC / 芯片文档三路探查与 SWD 刷写环境准备（2026-12-21）
+
+设备卡死后，从"主机能否控制 MCU 复位/供电"和"芯片有无强制下载入口"两个方向各做了一轮排查，结论均为否定，同时把硬件刷写环境备齐。
+
+**一、PCH GPIO：指纹不在公开线里**
+
+`gpiochip0` 为 Intel PCH 控制器（`platform/INT34C5:00`，360 条线）。全量枚举已占用的只有 4 条：
+
+```
+ gpio-23  ( |avdd        ) out lo
+ gpio-144 ( |avdd        ) out lo
+ gpio-268 ( |privacy-led ) out lo
+ gpio-357 ( |privacy-led ) out lo
+```
+
+`avdd` 与 `privacy-led` 都是摄像头用途，另有一整套 `INT3472:00`~`INT3472:0c`（13 个相机电源/复位控制器）。**没有一条线连到指纹的 RESET / BOOT0。**
+
+**二、EC：能读 RAM，不能安全操作 GPIO**
+
+`ec_sys` 加载成功，`/sys/kernel/debug/ec/ec0/io` 可读，256 字节 RAM 已完整 dump（0xB0 附近可见 "LION" 电池标识与电压/温度字段）。但 `ec_sys` **只暴露 RAM，不暴露 EC 的 GPIO 控制通道**；华为 EC 的寄存器映射无公开文档。盲写 EC RAM 存在整机变砖风险，**判定为不可动**。
+
+**三、芯片文档：ST411SEC 无公开资料**
+
+Goodix 官网开放的 DFU 文档全部属于 GR551x / GR533x 等 BLE 芯片。`ST411SEC` 作为安全 MCU 没有对外 datasheet，**拿不到"强制下载模式"的引脚定义与进入时序**。没有文档就无法构造软件侧的 DFU 触发。
+
+**三条路均否定，软件侧确认到顶。**
+
+**四、MCU 型号推断（从镜像头反推）**
+
+- `SP = 0x20020000` → RAM 128 KB
+- `RESET = 0x0803C309` → flash 至少 256 KB（偏移 0x3C309 已超 256KB 边界）
+
+符合 **STM32F4 系**（如 F405/F407 量级）的特征。据此选定 `target/stm32f4x.cfg` 作为刷写配置。
+
+**五、刷写环境（已就绪）**
+
+| 主机 | 工具 | 状态 |
+|---|---|---|
+| 笔记本 Qin-PC（deepin） | openocd 0.12.0、st-flash 1.8.0 | 已装，`stm32f4x.cfg` / `stlink.cfg` 均在 |
+| 主力机（Windows） | pyocd 0.47.0 | 已装，仅用于连通性探测 |
+
+注意：pyocd 内置 STM32F4 target 只有 F412/F429/F439，**不含 F405/F407**，`cortex_m` 通用 target 无 flash 算法，因此**擦写走笔记本的 openocd，Windows 侧只做探测**。
+
+**六、镜像与脚本**
+
+- `/root/fp-build/fw/GF_ST411SEC_APP_12609.bin` = **246,537 字节**，MD5 `efb7cff7e5c4c159d30c75d117928c8e`（已同步至主力机 `%TEMP%\fpfix\`）
+- `/tmp/fp_swd.cfg`：`interface/stlink.cfg` + `hla_swd` + `reset_config srst_only srst_nogate connect_assert_srst` + `target/stm32f4x.cfg` + `adapter speed 480`
+- `flash_fp.sh`：init → reset halt → `flash write_image erase` @ `0x08000000` → verify → reset run
+- `detect_fp.bat`：Windows 侧 `pyocd list` + `status` + `read32 0x08000000`，用于确认接线
+
+**七、拆机参考**
+
+iFixit《Huawei MateBook E 2022 SSD Upgrade》给出完整开壳路径：微波加热 iOpener 30 秒 → 加热底边 90 秒 → iSclack 开口 → 撬片沿四周切胶 → 抬屏（右侧，注意排线）→ 拆 2 颗 PH1 卸排线支架 → 拆 46 颗银色 PH1 + 4 颗黑色 PH1 → 取下中框。指纹模组位于左侧边框内侧，需再拆一层。
+
+**下一步卡点**：SWD 测试点（`SWDIO / SWCLK / GND / 3V3`，可能还有 `NRST`）的具体位置需拆到模组级才能确认，公开资料没有 MateBook E 该模组的测试点图。
